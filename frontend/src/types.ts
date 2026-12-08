@@ -64,6 +64,8 @@ export interface ReplyChange {
   label: string;
   before: string;
   after: string;
+  previous_value: string | null;
+  new_value: string | null;
 }
 
 export interface ReplyResponse {

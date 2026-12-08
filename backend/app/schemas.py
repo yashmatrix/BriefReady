@@ -115,6 +115,8 @@ class ReplyChange(BaseModel):
     label: str
     before: str
     after: str
+    previous_value: str | None = None
+    new_value: str | None = None
 
 
 class ReplyResponse(BaseModel):

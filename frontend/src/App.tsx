@@ -66,7 +66,8 @@ function briefFromItems(items: EvidenceItem[]) {
   const unresolved = items.filter((item) => item.status !== 'Confirmed');
   const section = (predicate: (item: EvidenceItem) => boolean) => {
     const values = confirmed.filter(predicate).map((item) => {
-      const evidence = item.quote ? ` _(“${item.quote}”)_` : item.source ? ` _(${item.source})_` : '';
+      const quoted = item.quote ? ` _(${item.source === 'Client reply' ? 'client reply' : 'client'}: “${item.quote}”)_` : '';
+      const evidence = quoted + (item.team_note ? ` (our note: ${item.team_note})` : '');
       return `- ${item.label}${evidence}`;
     });
     return values.length ? values.join('\n') : '- To be confirmed';
@@ -221,6 +222,7 @@ function App() {
     setNotice('');
     setReplyResult(null);
     setNoteDrafts({});
+    setReplyText('');
     try {
       const response = await analyzeRequest(text.trim(), projectType);
       setResult(response);
@@ -268,7 +270,6 @@ function App() {
       polarity: current.suggested_reading || current.polarity,
       flags: [],
       questions: [],
-      source: 'Reviewed by user',
       reason: `You accepted the suggested reading: ${current.suggested_reading || 'required'}.`,
       edited: true,
       group_id: null,
@@ -312,7 +313,8 @@ function App() {
       polarity: candidate.polarity === 'undecided' ? 'required' as const : candidate.polarity,
       flags: [],
       questions: [],
-      source: 'Client confirmation note',
+      source: candidate.quote ? candidate.source : 'Client confirmation note',
+      label: candidate.label.replace(/^Vague: /, 'Clarified: '),
       reason: 'A human reviewer recorded that the client confirmed this point.',
       team_note: note,
       edited: true,
@@ -403,8 +405,11 @@ function App() {
 
   const highlightedSegments = useMemo(() => {
     if (!result) return [];
+    // The server counts characters like Python does (an emoji is 1), so split the same way.
+    const chars = Array.from(result.original_text);
+    const cut = (from: number, to?: number) => chars.slice(from, to).join('');
     const spans = result.items
-      .filter((item) => item.source === 'Request' && item.quote && item.start != null && item.end != null && item.start >= 0 && item.end <= result.original_text.length)
+      .filter((item) => item.quote && item.start != null && item.end != null && item.start >= 0 && item.end <= chars.length)
       .sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || (a.end ?? 0) - (b.end ?? 0));
     const segments: Array<{ text: string; item?: EvidenceItem }> = [];
     let cursor = 0;
@@ -412,11 +417,11 @@ function App() {
       const start = item.start as number;
       const end = item.end as number;
       if (start < cursor || end <= start) return;
-      if (start > cursor) segments.push({ text: result.original_text.slice(cursor, start) });
-      segments.push({ text: result.original_text.slice(start, end), item });
+      if (start > cursor) segments.push({ text: cut(cursor, start) });
+      segments.push({ text: cut(start, end), item });
       cursor = end;
     });
-    if (cursor < result.original_text.length) segments.push({ text: result.original_text.slice(cursor) });
+    if (cursor < chars.length) segments.push({ text: cut(cursor) });
     return segments;
   }, [result]);
 
@@ -564,7 +569,7 @@ function App() {
                         <select id={`status-${item.id}`} className="status-select" value={item.status} onChange={(event) => setItemStatus(item, event.target.value as Status)}>
                           <option value="Confirmed" disabled={item.flags.length > 0 || item.kind === 'vague' || item.kind === 'missing' || !item.quote}>Confirmed</option>
                           <option value="Unclear">Unclear</option>
-                          <option value="Missing">Missing</option>
+                          <option value="Missing" disabled={Boolean(item.quote)}>Missing</option>
                         </select>
                       </div>
                       <label className="sr-only" htmlFor={`label-${item.id}`}>Item description</label>
@@ -572,7 +577,16 @@ function App() {
                         id={`label-${item.id}`}
                         className="item-label-input"
                         value={item.label}
-                        onChange={(event) => updateItem(item.id, (current) => ({ ...current, label: event.target.value, edited: true }))}
+                        onChange={(event) => updateItem(item.id, (current) => ({
+                          ...current,
+                          label: event.target.value,
+                          edited: true,
+                          // A reworded claim must be reviewed again before it counts as Confirmed.
+                          ...(current.status === 'Confirmed' ? {
+                            status: 'Unclear' as Status,
+                            flags: [{ type: 'fuzzy' as const, message: 'Description edited after confirmation. Add a client confirmation note.' }],
+                          } : {}),
+                        }))}
                       />
                       <div className="item-evidence">
                         {item.quote ? <><strong>{item.source === 'Request' ? 'Client' : item.source}:</strong> “{item.quote}”</> : item.source === 'Checklist' ? 'No quote. Added by the project-type checklist.' : item.source}
@@ -607,6 +621,9 @@ function App() {
                   <button type="button" role="tab" aria-selected={activeTab === 'list'} onClick={() => setActiveTab('list')}><ListChecks size={15} /> Checklist</button>
                   <button type="button" role="tab" aria-selected={activeTab === 'qs'} onClick={() => setActiveTab('qs')}><MessageCircle size={15} /> Questions</button>
                 </div>
+                {((activeTab === 'brief' && briefEdited) || (activeTab === 'list' && checklistEdited)) && (
+                  <p className="team-note" role="status">You edited this by hand, so newer item changes are not included. Use “Reset to generated” to include them.</p>
+                )}
                 <div className="output-actions">
                   <button className="mini-action" type="button" onClick={() => void copyCurrent()}><Copy size={14} /> {copied ? 'Copied ✓' : 'Copy'}</button>
                   {activeTab !== 'qs' && <button className="mini-action" type="button" onClick={downloadCurrent}><ArrowDownToLine size={14} /> Download .md</button>}
@@ -675,8 +692,8 @@ function App() {
                   <h3>Before and after</h3>
                   <p className="muted">Clear: {replyResult.before_score.confirmed} of {replyResult.before_score.total} → {replyResult.after_score.confirmed} of {replyResult.after_score.total}. Undecided: {replyResult.before_score.undecided} → {replyResult.after_score.undecided}.</p>
                   <div className="table-scroll"><table>
-                    <thead><tr><th>Item</th><th>Before</th><th>After</th></tr></thead>
-                    <tbody>{replyResult.changes.length ? replyResult.changes.map((change) => <tr key={`${change.item_id}-${change.label}`}><td>{change.label}</td><td>{change.before}</td><td>{change.after}</td></tr>) : <tr><td colSpan={3}>No open question matched this reply.</td></tr>}</tbody>
+                    <thead><tr><th>Item (old → new value)</th><th>Before</th><th>After</th></tr></thead>
+                    <tbody>{replyResult.changes.length ? replyResult.changes.map((change) => <tr key={`${change.item_id}-${change.label}`}><td>{change.label}<br /><small>{change.previous_value ?? '—'} → {change.new_value ?? '—'}</small></td><td>{change.before}</td><td>{change.after}</td></tr>) : <tr><td colSpan={3}>No open question matched this reply.</td></tr>}</tbody>
                   </table></div>
                 </div>
               )}

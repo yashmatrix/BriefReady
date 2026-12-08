@@ -31,7 +31,7 @@ DATE_RE = re.compile(
     rf"\b(?:"
     rf"\d{{1,2}}(?:st|nd|rd|th)?\s+{MONTH}(?:\s+\d{{4}})?|"
     rf"(?:end of|early|mid)\s+{MONTH}|"
-    rf"{MONTH}\s+\d{{1,2}}(?:,?\s+\d{{4}})?|"
+    rf"{MONTH}\s+\d{{1,2}}(?!\s*-?\s*(?:pages?|screens?|products?|rounds?|revisions?|words?))(?:,?\s+\d{{4}})?|"
     rf"(?:next|this)\s+(?:week|month|{WEEKDAY})|"
     rf"by\s+{WEEKDAY}|tomorrow|"
     rf"\d{{1,2}}[/-]\d{{1,2}}(?:[/-]\d{{2,4}})?"
@@ -63,11 +63,11 @@ SUPPLY_RE = re.compile(
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 NEGATION_RE = re.compile(
-    r"\b(?:not|no|don't|dont|do not|doesn't|does not|never|without|skip|exclude|excluding|instead of|no need for|nahi|nahin|mat|bina)\b",
+    r"\b(?:not|no|don't|dont|do not|won't|can't|shouldn't|isn't|aren't|drop|remove|doesn't|does not|never|without|skip|exclude|excluding|instead of|no need for|nahi|nahin|mat|bina)\b",
     re.IGNORECASE,
 )
 CONDITION_RE = re.compile(
-    r"\b(?:if|unless|maybe|might|perhaps|optional|depends|only when|for now|we will see|could|agar|shayad)\b",
+    r"\b(?:if|unless|maybe|might|perhaps|optional|depends|only when|for now|we will see|could|possibly|not sure|unsure|considering|(?:i|we) may|agar|shayad)\b",
     re.IGNORECASE,
 )
 
@@ -384,42 +384,133 @@ def _add_regex_items(text: str, specs: Iterable[PatternSpec], items: list[Eviden
             )
 
 
+# Words that end the reach of an earlier "no / don't". A plain comma does not,
+# so that every entry in "No blog, login or chat" is covered.
+SCOPE_BREAK_RE = re.compile(
+    r"[;:]|\b(?:but|however|actually|just|only|instead(?! of))\b|"
+    r"(?:,|\band)\s*(?=(?:i|we|please|add|build|include|make|need|want)\b)",
+    re.IGNORECASE,
+)
+TRAILING_NEGATION_RE = re.compile(
+    r"^\s*(?:(?:is|are|will be|should be|must be)\s+)?"
+    r"(?:not\b(?!\s+(?:have|include|look|use|require|sure))|no longer|isn't|aren't|nahi|nahin|mat\b|excluded|removed)",
+    re.IGNORECASE,
+)
+POLITE_REQUEST_RE = re.compile(r"\b(?:can|could|would|will) you\b", re.IGNORECASE)
+START_WORDS_RE = re.compile(r"\b(?:start(?:s|ing)?|begin(?:s|ning)?|kick[- ]?off)\b", re.IGNORECASE)
+END_WORDS_RE = re.compile(r"\b(?:deliver\w*|launch\w*|deadline|due|finish\w*|complete\w*|ready|live|by)\b", re.IGNORECASE)
+
+
+def _plain(text: str) -> str:
+    """Straighten curly apostrophes. Length is unchanged, so offsets stay valid."""
+    return text.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
+
+
+def _read_mention(text: str, start: int, end: int) -> tuple[str | None, str | None]:
+    """Return (negation cue, uncertainty cue) for one mention of a requirement."""
+    text = _plain(text)
+    left, right = _sentence_bounds(text, start)
+    sentence = text[left:right]
+    before = SCOPE_BREAK_RE.split(text[left:start])[-1]
+    before = re.sub(r"\bnot (?:sure|only)\b", "", before, flags=re.IGNORECASE)
+    negation = NEGATION_RE.search(before) or TRAILING_NEGATION_RE.search(text[end:right])
+
+    wording = POLITE_REQUEST_RE.sub("", sentence)
+    condition = CONDITION_RE.search(wording)
+    uncertain = condition.group(0) if condition else None
+    if not uncertain and sentence.rstrip().endswith("?") and not POLITE_REQUEST_RE.search(sentence):
+        uncertain = "?"
+    return (negation.group(0).strip() if negation else None), uncertain
+
+
+def _add_changed_mentions(text: str, items: list[EvidenceItem]) -> None:
+    """Keep a later mention when it says something different from the first one."""
+    for spec in TOP_SPECS + FEATURE_SPECS:
+        seen: set[tuple[bool, bool]] = set()
+        for match in spec.regex.finditer(text):
+            negation, uncertain = _read_mention(text, match.start(), match.end())
+            state = (bool(negation), bool(uncertain))
+            if seen and state not in seen:
+                items.append(
+                    _item(index=len(items) + 1, key=spec.key, label=spec.label, kind=spec.kind,
+                          quote=match.group(0), start=match.start(), end=match.end())
+                )
+            seen.add(state)
+
+
+def _separate_start_dates(text: str, items: list[EvidenceItem]) -> None:
+    """A date introduced by "start" or "begin" is not the delivery deadline."""
+    previous_end = 0
+    for item in sorted((i for i in items if i.key == "deadline" and i.kind == "number"), key=lambda i: i.start):
+        left = max(_sentence_bounds(text, item.start)[0], previous_end)
+        lead = text[left:item.start]
+        last_start = max((m.end() for m in START_WORDS_RE.finditer(lead)), default=-1)
+        last_end = max((m.end() for m in END_WORDS_RE.finditer(lead)), default=-1)
+        if last_start > last_end:
+            item.key, item.label = "start_date", f"Start date: {item.quote}"
+        previous_end = item.end
+
+
+def _date_parts(value: str) -> tuple[int, int, str] | None:
+    """(day, month, year) for an exact date, or None if it cannot be read safely."""
+    value = value.casefold()
+    numeric = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?", value)
+    if numeric:
+        day, month = int(numeric[1]), int(numeric[2])
+        # Both numbers up to 12 could be day/month or month/day.
+        if day <= 12 or month > 12:
+            return None
+        return day, month, numeric[3][-2:] if numeric[3] else ""
+    months = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+    day = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", value)
+    month = re.search(rf"\b({'|'.join(months)})[a-z]*", value)
+    year = re.search(r"\b\d{4}\b", value)
+    if not (day and month):
+        return None
+    return int(day[1]), months.index(month[1]) + 1, year[0][-2:] if year else ""
+
+
+def _distinct_values(key: str, group: list[EvidenceItem]) -> int:
+    if key not in {"deadline", "start_date"}:
+        return len({_normalize_value(i.quote or "") for i in group})
+    parsed = [_date_parts(i.quote or "") for i in group]
+    exact = {p[:2] for p in parsed if p}
+    years = {p[2] for p in parsed if p and p[2]}
+    other = {_normalize_value(i.quote or "") for i, p in zip(group, parsed) if not p}
+    return len(exact) + len(other) + max(len(years) - 1, 0)
+
+
 def _apply_interpretation_gates(text: str, items: list[EvidenceItem]) -> None:
     numeric_groups: dict[str, list[EvidenceItem]] = {}
+    mentions: dict[str, list[tuple[EvidenceItem, bool, bool]]] = {}
     for item in items:
         if item.kind == "vague" or not item.quote or item.start is None:
             continue
         sentence_start, sentence_end = _sentence_bounds(text, item.start)
-        clause_start, clause_end = _clause_bounds(text, item.start, sentence_start, sentence_end)
         sentence = text[sentence_start:sentence_end]
-        clause = text[clause_start:clause_end]
-        before_quote = text[clause_start:item.start]
-        after_quote = text[item.end or item.start:clause_end]
-
-        negation = NEGATION_RE.search(before_quote)
-        if not negation:
-            # Cues following the phrase can still govern it, e.g. "payment gateway nahi chahiye".
-            trailing = re.search(r"\b(?:nahi|nahin|mat|not|wanted|want)\b", after_quote, re.I)
-            negation = trailing
-        condition = CONDITION_RE.search(sentence)
+        negation, condition = _read_mention(text, item.start, item.end or item.start)
+        if item.kind in {"deliverable", "feature"} and item.key:
+            mentions.setdefault(item.key, []).append((item, bool(negation), bool(condition)))
 
         if negation and item.kind in {"deliverable", "feature"}:
-            cue = negation.group(0)
+            cue = negation
             item.status = Status.unclear
             item.flags.append(
                 ReviewFlag(
                     type="negation",
                     message=(
                         f'The phrase is near the negation cue “{cue}” in the same clause: '
-                        f'“{clause.strip()}”. The intended polarity needs human review.'
+                        f'“{sentence.strip()}”. The intended polarity needs human review.'
                     ),
                 )
             )
-            item.suggested_reading = Polarity.excluded
+            # A rejected item is never left as "required"; a hedged rejection stays undecided.
+            item.polarity = Polarity.undecided if condition else Polarity.excluded
+            item.suggested_reading = None if condition else Polarity.excluded
             item.questions.append(
                 _make_question(
                     f"negation-{item.id}",
-                    f'Should “{item.label}” be excluded? Your request says “{clause.strip()}”.',
+                    f'Should “{item.label}” be excluded? Your request says “{sentence.strip()}”.',
                     "The wording may mean this item is not wanted.",
                     "Excluded",
                     3,
@@ -428,17 +519,17 @@ def _apply_interpretation_gates(text: str, items: list[EvidenceItem]) -> None:
 
         if condition:
             item.status = Status.unclear
-            item.condition = condition.group(0)
+            item.condition = condition
             item.flags.append(
                 ReviewFlag(
                     type="condition",
-                    message=f'Conditional or hedged wording (“{condition.group(0)}”): “{sentence.strip()}”.',
+                    message=f'Conditional or hedged wording (“{condition}”): “{sentence.strip()}”.',
                 )
             )
             item.questions.append(
                 _make_question(
                     f"condition-{item.id}",
-                    f'Is “{item.label}” definitely in scope, or only “{condition.group(0)}…”?',
+                    f'Is “{item.label}” definitely in scope, or is it still undecided?',
                     "Hedged wording cannot be planned as a firm requirement.",
                     "Client to decide",
                     2,
@@ -448,9 +539,22 @@ def _apply_interpretation_gates(text: str, items: list[EvidenceItem]) -> None:
         if item.kind == "number" and item.key:
             numeric_groups.setdefault(item.key, []).append(item)
 
+    for key, found in mentions.items():
+        if len({(negated, hedged) for _, negated, hedged in found}) < 2:
+            continue
+        for item, _, _ in found:
+            item.group_id = key
+            item.suggested_reading = None  # the reviewer must pick one mention
+            item.flags.append(
+                ReviewFlag(type="conflict", message=f"The request says different things about “{item.label}”.")
+            )
+            item.questions.append(
+                _make_question(f"conflict-{key}", f"Do you want “{item.label}” included or not?",
+                               "The request says different things about it.", "Client to choose", 3)
+            )
+
     for key, group in numeric_groups.items():
-        values = {_normalize_value(item.quote or "") for item in group}
-        if len(values) > 1:
+        if _distinct_values(key, group) > 1:
             quoted_values = [f'“{item.quote}”' for item in group]
             joined = " vs ".join(quoted_values)
             for item in group:
@@ -527,7 +631,8 @@ def _add_missing_items(text: str, project_type: ProjectType, items: list[Evidenc
         checklist.extend(EXTRA_STORE_CHECKS)
 
     for key, label, regex, question, why, default, priority in checklist:
-        already_detected = bool(regex.search(text))
+        # A start date must not count as the deadline, so rely on the detected items.
+        already_detected = key != "deadline" and bool(regex.search(text))
         already_keyed = any(item.key == key and item.kind == "number" for item in items)
         if key == "features":
             already_detected = already_detected or any(item.kind == "feature" for item in items)
@@ -597,7 +702,9 @@ def analyse_request(text: str, selected_type: ProjectType) -> tuple[ProjectType,
 
     _add_regex_items(text, TOP_SPECS, items)
     _add_regex_items(text, FEATURE_SPECS, items)
+    _add_changed_mentions(text, items)
     _add_regex_items(text, NUMBER_SPECS, items)
+    _separate_start_dates(text, items)
     _add_vague_items(text, items)
     _apply_interpretation_gates(text, items)
     _add_missing_items(text, project_type, items)
@@ -647,6 +754,34 @@ def collect_questions(items: list[EvidenceItem]) -> list[ClientQuestion]:
     return sorted(by_key.values(), key=lambda question: (-question.priority, question.text.casefold()))
 
 
+DEADLINE_CONTEXT_RE = re.compile(r"\b(?:deadline|launch\w*|due|go(?:es)? live|ready|finish\w*|complete\w*)\b", re.I)
+FILLER_RE = re.compile(r"\b(?:it'?s|is|on|by|before|the|date|please|fine|ok|okay|yes|maybe|perhaps|either|or|and)\b|[\W_]", re.I)
+
+
+def _answers(key: str, reply: str) -> list[re.Match[str]]:
+    """Matches in the reply that are really about this question."""
+    pattern = ANSWER_PATTERNS.get(key)
+    found = []
+    for match in pattern.finditer(_plain(reply)) if pattern else []:
+        left, right = _sentence_bounds(reply, match.start())
+        sentence = _plain(reply)[left:right]
+        if key == "deadline":
+            bare = not FILLER_RE.sub("", DATE_RE.sub("", sentence))
+            if START_WORDS_RE.search(sentence) or not (bare or DEADLINE_CONTEXT_RE.search(sentence)):
+                continue
+        if key in {"content", "photos"}:
+            wanted = r"photos?|images?" if key == "photos" else r"content|text|copy|images?|photos?|logo"
+            if not re.search(rf"\b(?:{wanted})\b", match.group(0), re.I):
+                continue
+        found.append(match)
+    return found
+
+
+def _value(item: EvidenceItem) -> str:
+    text = item.quote or item.label
+    return f"{text} (excluded)" if item.polarity == Polarity.excluded else text
+
+
 def apply_client_reply(
     original_text: str,
     project_type: ProjectType,
@@ -658,91 +793,103 @@ def apply_client_reply(
 
     updated = deepcopy(items)
     before_score = score_items(updated)
-    before_snapshot = {item.id: (item.label, item.status.value) for item in updated}
+    before = {item.id: item.model_copy(deep=True) for item in updated}
     reply = reply_text.strip()
-    matched_keys: list[str] = []
+    answered = 0
 
-    open_keys: list[str] = []
-    for item in updated:
-        if item.status != Status.confirmed and item.key and item.key not in open_keys:
-            open_keys.append(item.key)
+    def from_reply(item: EvidenceItem, quote: str, status: Status, reason: str, flag: str | None = None) -> None:
+        item.quote, item.start, item.end, item.source = quote, -1, -1, "Client reply"
+        item.status, item.reason, item.team_note = status, reason, None
+        item.flags = [ReviewFlag(type=flag, message=f"{reason} Reply: “{quote}”")] if flag else []
+        if status == Status.confirmed:
+            item.questions, item.suggested_reading, item.group_id, item.condition = [], None, None, None
 
-    for key in open_keys:
-        regex = ANSWER_PATTERNS.get(key)
-        if not regex:
+    def add(key: str, label: str, kind: str, quote: str, reason: str, flag: str) -> EvidenceItem:
+        number = len(before) + len(updated) + 1
+        item = _item(index=number, key=key, label=label, kind=kind, quote=quote, start=-1, end=-1)
+        item.id = f"reply-{number:03d}"
+        from_reply(item, quote, Status.unclear, reason, flag)
+        updated.append(item)
+        return item
+
+    # 1. Answers to checklist, number and vague-term questions.
+    for key in list(dict.fromkeys(i.key for i in updated if i.key)):
+        matches = _answers(key, reply)
+        if not matches:
             continue
-        match = regex.search(reply)
+        group = [i for i in updated if i.key == key]
+        open_items = [i for i in group if i.status != Status.confirmed]
+        match = matches[0]
+        quote = reply[match.start():match.end()]
+        left, right = _sentence_bounds(reply, match.start())
+        sentence = reply[left:right].strip()
+        negation, uncertain = _read_mention(reply, match.start(), match.end())
+        negation = negation or re.search(r"\b(?:no|not|nothing|none|never)\b", quote, re.I)
+        several = _distinct_values(key, [_item(index=0, key=key, label="", kind="number",
+                  quote=reply[m.start():m.end()], start=0, end=0) for m in matches]) > 1
+        doubtful = bool(negation or uncertain or several)
+
+        if not open_items:
+            # A different value for something already confirmed is a conflict, not an overwrite.
+            known = {_normalize_value(i.quote or "") for i in group}
+            if key in {"deadline", "pages", "budget", "revisions", "products"} and _normalize_value(quote) not in known:
+                reason = "The reply gives a different value from the confirmed one."
+                for item in group:
+                    item.status, item.group_id, item.reason = Status.unclear, key, reason
+                    item.flags.append(ReviewFlag(type="conflict", message=f"{reason} Reply: “{sentence}”"))
+                add(key, f"{ANSWER_LABELS[key]}: {quote}", "number", quote, reason, "conflict").group_id = key
+            continue
+
+        keep = next((i for i in open_items if i.kind == "missing"), open_items[0])
+        if doubtful:
+            from_reply(keep, sentence, Status.unclear, "The reply is hedged, negated or gives several values.", "condition")
+            continue
+        merged = {i.id for i in open_items if i is not keep}
+        updated = [i for i in updated if i.id not in merged]
+        from_reply(keep, quote, Status.confirmed, "Answered in the client reply.")
+        keep.polarity = Polarity.required
+        keep.kind = "number" if key in {"deadline", "pages", "budget", "revisions", "products"} else "decision"
+        keep.label = f"{ANSWER_LABELS.get(key, key)}: {quote}"
+        answered += 1
+
+    # 2. Features the reply accepts, rejects or newly asks for.
+    for spec in FEATURE_SPECS:
+        match = spec.regex.search(_plain(reply))
         if not match:
             continue
-
-        start, end = match.span()
-        sentence_start, sentence_end = _sentence_bounds(reply, start)
-        clause_start, clause_end = _clause_bounds(reply, start, sentence_start, sentence_end)
-        sentence = reply[sentence_start:sentence_end]
-        clause_before = reply[clause_start:start]
-        clause_after = reply[end:clause_end]
-        cue = CONDITION_RE.search(sentence) or NEGATION_RE.search(clause_before + " " + clause_after)
-        group = [item for item in updated if item.key == key and item.status != Status.confirmed]
-        if not group:
-            continue
-
-        if cue:
-            for item in group:
-                item.status = Status.unclear
-                item.flags.append(
-                    ReviewFlag(
-                        type="condition" if CONDITION_RE.search(sentence) else "negation",
-                        message=f'The client reply is hedged or negated (“{cue.group(0)}”): “{sentence.strip()}”. A person must decide.',
-                    )
-                )
-                item.reason = "The reply contains a condition or negation; it was not auto-confirmed."
-            continue
-
-        quote = match.group(0)
-        # Gate 1 applies to the reply too: never promote without an exact source quote.
-        if not quote_is_verifiable(reply, quote):
-            continue
-        keep = next((item for item in group if item.quote and _normalize_value(item.quote) == _normalize_value(quote)), group[0])
-        merged_ids = {item.id for item in group if item.id != keep.id}
-        updated = [item for item in updated if item.id not in merged_ids]
-        keep.status = Status.confirmed
-        keep.polarity = Polarity.required
-        keep.quote = quote
-        keep.start = -1
-        keep.end = -1
-        keep.source = "Client reply"
-        keep.reason = "Answered in the client reply; the reply quote was verified against the pasted response."
-        keep.flags = []
-        keep.questions = []
-        keep.suggested_reading = None
-        keep.group_id = None
-        keep.condition = None
-        keep.kind = "number" if key in {"deadline", "pages", "budget", "revisions", "products"} else "decision"
-        keep.label = f"{ANSWER_LABELS.get(key, key.replace('_', ' ').title())}: {quote}"
-        matched_keys.append(key)
+        quote = reply[match.start():match.end()]
+        negation, uncertain = _read_mention(reply, match.start(), match.end())
+        left, right = _sentence_bounds(reply, match.start())
+        sentence = reply[left:right].strip()
+        wanted = Polarity.excluded if negation else Polarity.required
+        existing = next((i for i in updated if i.key == spec.key), None)
+        if existing is None:
+            item = add(spec.key, spec.label, "feature", quote, "Mentioned for the first time in the reply.", "fuzzy")
+            item.polarity = Polarity.undecided if uncertain else wanted
+            item.suggested_reading = None if uncertain else wanted
+        elif existing.status == Status.confirmed:
+            if existing.polarity != wanted:
+                from_reply(existing, sentence, Status.unclear, "The reply contradicts the confirmed reading.", "conflict")
+        elif uncertain:
+            from_reply(existing, sentence, Status.unclear, "The reply is still uncertain.", "condition")
+        elif negation:
+            from_reply(existing, sentence, Status.confirmed, "The client rejected this in the reply.")
+            existing.polarity = Polarity.excluded
+            answered += 1
 
     after_score = score_items(updated)
     changes: list[ReplyChange] = []
     for item in updated:
-        previous = before_snapshot.get(item.id)
-        if previous and (previous[0] != item.label or previous[1] != item.status.value):
-            changes.append(
-                ReplyChange(
-                    item_id=item.id,
-                    label=item.label,
-                    before=previous[1],
-                    after=item.status.value,
-                )
-            )
-    for old_id, (old_label, old_status) in before_snapshot.items():
-        if not any(item.id == old_id for item in updated):
-            changes.append(ReplyChange(item_id=old_id, label=old_label, before=old_status, after="Merged into answered item"))
+        old = before.get(item.id)
+        if old and (_value(old), old.status) == (_value(item), item.status):
+            continue
+        changes.append(ReplyChange(item_id=item.id, label=item.label,
+                                   before=old.status.value if old else "New", after=item.status.value,
+                                   previous_value=_value(old) if old else None, new_value=_value(item)))
+    for item_id, old in before.items():
+        if not any(i.id == item_id for i in updated):
+            changes.append(ReplyChange(item_id=item_id, label=old.label, before=old.status.value,
+                                       after="Merged into answered item", previous_value=_value(old)))
 
-    return (
-        updated,
-        before_score,
-        after_score,
-        changes,
-        len(matched_keys),
-        f"Applied {len(matched_keys)} client answer(s)." if matched_keys else "No open question matched this reply. Unmatched items remain unchanged.",
-    )
+    message = f"Confirmed {answered} answer(s); {len(changes)} item change(s)." if changes else "Nothing in this reply changed the review."
+    return updated, before_score, after_score, changes, answered, message
