@@ -9,11 +9,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from .llm import extract_with_llm
+from .ai_merge import merge_ai_proposals
+from .llm import extract_with_llm, llm_configured
 from .rules import (
-    _apply_interpretation_gates,
-    _item,
-    _validate_quotes,
     analyse_request,
     apply_client_reply,
     collect_questions,
@@ -22,13 +20,8 @@ from .rules import (
 from .schemas import (
     AnalyzeRequest,
     AnalyzeResponse,
-    EvidenceItem,
-    Polarity,
-    ProjectType,
     ReplyRequest,
     ReplyResponse,
-    ReviewFlag,
-    Status,
 )
 
 logger = logging.getLogger("briefready")
@@ -63,79 +56,9 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "BriefReady API",
-        "llm_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "llm_configured": llm_configured(),
         "storage": "none",
     }
-
-
-def _append_ai_items(text: str, items: list[EvidenceItem], proposals: list[dict[str, Any]]) -> list[EvidenceItem]:
-    """Use AI only as a proposer. Gate 1 and Gate 2 run again on every proposal."""
-    result = list(items)
-    next_index = len(result) + 1
-    for proposal in proposals:
-        quote = str(proposal.get("quote", "")).strip()
-        label = str(proposal.get("label", "")).strip()
-        category = str(proposal.get("category", "")).strip().lower()
-        if not quote or not label or not quote_is_exact(text, quote):
-            continue
-        if any(existing.quote and re.sub(r"\s+", " ", existing.quote).casefold() == re.sub(r"\s+", " ", quote).casefold() for existing in result):
-            continue
-        start = text.find(quote)
-        if start < 0:
-            continue
-        kind = category if category in {"deliverable", "feature", "number", "decision"} else "decision"
-        key = proposal.get("key") or re.sub(r"[^a-z0-9]+", "_", label.casefold()).strip("_")
-        polarity = Polarity.excluded if str(proposal.get("polarity", "required")).lower() == "excluded" else Polarity.required
-        item = _item(
-            index=next_index,
-            key=str(key),
-            label=label,
-            kind=kind,
-            quote=quote,
-            start=start,
-            end=start + len(quote),
-            polarity=polarity,
-            status=Status.unclear,
-            reason="AI proposal; exact quote verified by Gate 1. A reviewer must confirm the interpretation.",
-        )
-        item.flags.append(
-            ReviewFlag(
-                type="ai_review",
-                message="This item was proposed by the AI and is not covered by a matching deterministic rule. Review its meaning before confirming it.",
-            )
-        )
-        condition = proposal.get("condition")
-        if condition:
-            item.condition = str(condition)
-            item.status = Status.unclear
-            item.flags.append(ReviewFlag(type="condition", message=f"AI detected a condition: {condition}. Human review is required."))
-        result.append(item)
-        next_index += 1
-
-    _apply_interpretation_gates(text, result)
-    result, _, _ = _validate_quotes(text, result)
-
-    # Rechecking the original rule items is intentional (conflicts can span AI
-    # proposals), but it can rediscover the same flag/question. Keep one of each.
-    for item in result:
-        unique_flags = {}
-        for flag in item.flags:
-            unique_flags[(flag.type, flag.message)] = flag
-        item.flags = list(unique_flags.values())
-
-        unique_questions = {}
-        for question in item.questions:
-            unique_questions[question.key] = question
-        item.questions = list(unique_questions.values())
-
-    result.sort(key=lambda item: (item.kind == "missing", item.start if item.start is not None else 10**9, item.id))
-    for index, item in enumerate(result, start=1):
-        previous_id = item.id
-        item.id = f"item-{index:03d}"
-        for question in item.questions:
-            if question.key.endswith(previous_id) and question.key.startswith(("negation-", "condition-", "tension-")):
-                question.key = question.key.split("-", 1)[0] + f"-{item.id}"
-    return result
 
 
 def quote_is_exact(text: str, quote: str) -> bool:
@@ -151,15 +74,22 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
     engine = "rules"
     notice = "Rules-only mode is active. Add an LLM API key to enable optional extraction; all confirmation gates stay server-side."
 
-    proposals = await extract_with_llm(text)
-    if proposals is not None:
-        items = _append_ai_items(text, items, proposals)
+    llm = await extract_with_llm(text, project_type.value)
+    if llm.items is not None:
+        items, stats = merge_ai_proposals(text, items, llm.items)
         ai_used = True
         engine = "rules + AI"
-        notice = "AI proposals were checked by the same quote and interpretation gates. Review flags still require a person."
+        rejected = stats["rejected"] + llm.dropped
+        notice = (
+            f"AI ({llm.provider}) proposed {stats['proposed']} items; {stats['added']} added, "
+            f"{stats['reconciled']} cross-checked against rules, {rejected} rejected by the quote gate. "
+            "Review flags still require a person."
+        )
         quoted = [item for item in items if item.quote]
         verified = sum(quote_is_exact(text, item.quote or "") for item in quoted)
         quote_gate = f"{verified}/{len(quoted)} quotes verified"
+    elif llm.error and llm.error != "no_key":
+        notice = f"The AI step was unavailable ({llm.error}); showing the rules-only result. Gates are unchanged."
 
     return AnalyzeResponse(
         original_text=text,

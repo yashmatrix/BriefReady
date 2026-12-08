@@ -82,10 +82,10 @@ source .venv/bin/activate
 # .venv\Scripts\Activate.ps1
 
 pip install -r requirements.txt
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn --env-file .env app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-The API is available at `http://127.0.0.1:8000`. Interactive API docs are at `http://127.0.0.1:8000/docs`.
+The command loads `backend/.env` if present; omit `--env-file .env` if you do not have one. The API is available at `http://127.0.0.1:8000`. Interactive API docs are at `http://127.0.0.1:8000/docs`.
 
 ### 2. Start the frontend in a second terminal
 
@@ -101,21 +101,15 @@ Open `http://localhost:5173`. Vite proxies `/api` calls to `http://127.0.0.1:800
 
 The app works without an AI API key. In that case, the deterministic rules engine still runs the analysis and all three gates.
 
-To enable the optional LLM extraction, export these environment variables before starting FastAPI:
+To enable optional LLM extraction without Docker, add your provider settings to `backend/.env`. For Gemini:
 
-```bash
-export OPENAI_API_KEY="your-key"
-export OPENAI_BASE_URL="https://api.openai.com/v1"
-export OPENAI_MODEL="gpt-4o-mini"
+```dotenv
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your-key
+GEMINI_MODEL=gemini-2.5-flash
 ```
 
-Windows PowerShell:
-
-```powershell
-$env:OPENAI_API_KEY = "your-key"
-$env:OPENAI_BASE_URL = "https://api.openai.com/v1"
-$env:OPENAI_MODEL = "gpt-4o-mini"
-```
+The app also supports Anthropic (`ANTHROPIC_API_KEY`, optionally `ANTHROPIC_MODEL` / `ANTHROPIC_BASE_URL`) and OpenAI-compatible APIs (`OPENAI_API_KEY`, optionally `OPENAI_MODEL` / `OPENAI_BASE_URL`). If you set more than one provider key, set `LLM_PROVIDER` to choose one. Keep `.env` private; it is ignored by Git. The backend reads it only when started with `uvicorn --env-file .env ...`.
 
 The backend makes one low-temperature JSON-mode chat-completions request per analysis. It treats the pasted request as untrusted data, not instructions. AI proposals are not automatically Confirmed: the server checks quote evidence and interpretation, and leaves AI-only proposals flagged for human review. The API key is read only by the backend; do not put it in a `VITE_*` frontend variable.
 
@@ -136,10 +130,10 @@ The suite contains 51 tests, including 24 hand-labelled request cases. It covers
 From the project root:
 
 ```bash
-docker compose up --build
+docker compose --env-file backend/.env up --build
 ```
 
-Open `http://localhost:8080`. The API is also exposed at `http://localhost:8000`. Without `OPENAI_API_KEY`, the app runs in rules-only mode. To enable AI, export `OPENAI_API_KEY` (and optionally `OPENAI_MODEL` / `OPENAI_BASE_URL`) before running Compose.
+Open `http://localhost:8080`. The API is also exposed at `http://localhost:8000`. Alternatively, define the provider variables in the root `.env` file and run `docker compose up --build`. If no provider key is configured, the app runs in rules-only mode.
 
 ## API endpoints
 
